@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="app-version" content="2026-11-30-1">
+<meta name="app-version" content="2026-12-03-1">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>리콜 예약리스트</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
@@ -509,10 +509,45 @@ input[type=file]{padding:4px;font-size:.78rem;background:none;border:0;width:aut
     return { cls: 'order', label: '주문 필요' };
   }
   const STOCK_OPTS = ['자체재고', '주문 필요', '재고 문의'];
+  // ---- 예약별 S09 재고 배정: 오늘 이후 예약을 날짜 순으로, 부품 수량만큼 재고에서 차감 ----
+  // 예) 재고 1개 · 예약 2대 → 먼저 잡힌 1대는 자체재고, 다음 1대는 주문 필요
+  function rcNeeds(rc) {
+    const qtyOf = new Map();
+    (rc.pdfParts || []).forEach(p => { if (p.no) qtyOf.set(pkey(p.no), Math.max(1, parseInt(String(p.qty || '').replace(/[^0-9]/g, ''), 10) || 1)); });
+    const need = new Map();
+    rcPartList(rc).forEach(k => need.set(k, qtyOf.get(k) || 1));
+    return need;
+  }
+  function resAlloc() {
+    const out = new Map();
+    if (!s09.meta) return out;
+    const t = today(), remain = new Map();
+    const list = state.reservations.filter(r => (r.date || '') >= t)
+      .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || 0) - (b.createdAt || 0));
+    for (const r of list) {
+      const rc = state.recalls.get(norm(r.recall));
+      if (!rc || r.stock || rc.stockOverride) continue;          // 직접 지정한 예약·리콜은 배정에서 제외
+      const a = autoStock(rc); if (!a || (a.cls !== 'own' && a.cls !== 'order')) continue;
+      const have = new Map();
+      (s09Match(rc) || []).forEach(h => have.set(h.want, (have.get(h.want) || 0) + (h.qty > 0 ? h.qty : 0)));
+      const need = rcNeeds(rc), left = k => remain.has(k) ? remain.get(k) : (have.get(k) || 0);
+      const short = [...need].filter(([k, q]) => left(k) < q);
+      if (need.size && !short.length) {
+        need.forEach((q, k) => remain.set(k, left(k) - q));
+        out.set(r.id, { cls: 'own', label: '자체재고' });
+      } else {
+        // 재고 자체는 있는데 앞 예약에 다 배정된 경우
+        const taken = short.some(([k]) => (have.get(k) || 0) > 0);
+        out.set(r.id, { cls: 'order', label: '주문 필요', note: taken ? '재고는 앞 예약에 배정' : '' });
+      }
+    }
+    return out;
+  }
   // 필터용: 화면에 보이는 재고현황 글자
-  function stockLabel(rc, resOverride) {
+  function stockLabel(rc, resOverride, resId) {
     const over = resOverride || (rc && rc.stockOverride) || '';
     if (over) return stockKind(over).label;
+    if (resId && state.alloc && state.alloc.has(resId)) return state.alloc.get(resId).label;
     const a = autoStock(rc);
     return a ? a.label : stockKind(rc ? rc.stock : '').label;
   }
@@ -521,10 +556,12 @@ input[type=file]{padding:4px;font-size:.78rem;background:none;border:0;width:aut
     return rc.pdfPartsStatus || 'unread';
   }
   // rc: 리콜, resOverride: 예약별 지정값, sel: goyang 계정용 변경 칸 {kind:'res'|'rc', id}
-  function stockCell(rc, resOverride, sel) {
+  function stockCell(rc, resOverride, sel, resId) {
     const over = resOverride || (rc && rc.stockOverride) || '';
     let chip;
+    const al = !over && resId && state.alloc && state.alloc.get(resId);
     if (over) { const k = stockKind(over); chip = `<span class="chip ${k.cls}">${esc(over)}</span><span class="stocknote">${resOverride ? '이 예약만 직접 지정' : '직접 지정'}</span>`; }
+    else if (al) chip = `<span class="chip ${al.cls}">${esc(al.label)}</span>${al.note ? `<span class="stocknote">${esc(al.note)}</span>` : ''}`;
     else {
       const a = autoStock(rc);
       if (a) chip = `<span class="chip ${a.cls}">${esc(a.label)}</span>`;
@@ -667,7 +704,7 @@ input[type=file]{padding:4px;font-size:.78rem;background:none;border:0;width:aut
       recall: r => val(r.recall),
       vin: r => val(r.vin),
       plate: r => val(r.plate),
-      stock: r => stockLabel(state.recalls.get(r.recall), r.stock),
+      stock: r => stockLabel(state.recalls.get(r.recall), r.stock, r.id),
       parts: r => PART_LABEL[partState(state.recalls.get(r.recall))] || '미확인',
       note: r => val(r.note),
       pdf: r => blobOk((state.recalls.get(r.recall) || {}).pdf) ? 'PDF 있음' : 'PDF 없음',
@@ -773,6 +810,7 @@ input[type=file]{padding:4px;font-size:.78rem;background:none;border:0;width:aut
   function renderRes() {
     const body = $('#resBody'), q = norm($('#q-res').value), t = today();
     if (!state.loaded.r) return;
+    state.alloc = resAlloc();
     let rows = state.reservations.slice();
     if (state.filter === 'up') rows = rows.filter(r => (r.date || '') >= t);
     if (state.filter === 'past') rows = rows.filter(r => (r.date || '') < t);
@@ -801,7 +839,7 @@ input[type=file]{padding:4px;font-size:.78rem;background:none;border:0;width:aut
         <td class="mono">${esc(r.recall)}${rc ? '' : ' <span class="chip err">목록 없음</span>'}${titleHtml(rc)}</td>
         <td class="mono">${esc(r.vin)}${v.ok ? '' : ` <span class="chip err" title="${esc(v.msg)}">오류</span>`}</td>
         <td class="nowrap">${esc(r.plate)}</td>
-        <td>${stockCell(rc, r.stock)}</td>
+        <td>${stockCell(rc, r.stock, null, r.id)}</td>
         <td class="parts">${partsCell(rc, 'res:' + r.id)}</td>
         <td>${esc(r.note)}</td>
         <td>${pdfLink(rc)}</td>
@@ -1751,6 +1789,7 @@ input[type=file]{padding:4px;font-size:.78rem;background:none;border:0;width:aut
   function showAck() {
     const box = $('#ackModal'), list = pendingAcks();
     if (!list.length) { box.hidden = true; ack.shownId = null; document.title = '리콜 예약리스트'; return; }
+    state.alloc = resAlloc();
     const r = list[0], rc = state.recalls.get(r.recall), v = vinCheck(r.vin);
     if (ack.shownId !== r.id) beep();
     ack.shownId = r.id;
@@ -1762,7 +1801,7 @@ input[type=file]{padding:4px;font-size:.78rem;background:none;border:0;width:aut
       ackRow('리콜번호', `<span class="mono"><strong>${esc(r.recall)}</strong></span>${rc && rc.pdfTitle ? `<span class="sub2">${esc(rc.pdfTitle)}</span>` : ''}${rc ? '' : ' <span class="chip err">목록 없음</span>'}`) +
       ackRow('차대번호', `<span class="mono">${esc(r.vin)}</span>${v.ok ? '' : ` <span class="chip err">${esc(v.msg)}</span>`}`) +
       ackRow('차량번호', esc(r.plate) || '<span class="sub2">—</span>') +
-      ackRow('재고현황', stockCell(rc, r.stock)) +
+      ackRow('재고현황', stockCell(rc, r.stock, null, r.id)) +
       ackRow('부품번호', partsCell(rc, 'ack:' + r.id) || '<span class="sub2">—</span>') +
       ackRow('비고', esc(r.note) || '<span class="sub2">—</span>') +
       ackRow('PDF', pdfLink(rc) || '<span class="sub2">PDF 없음</span>') +
